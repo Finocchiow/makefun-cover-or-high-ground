@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Cover or High Ground — Turn-Based Tactics</title>
+<style>html,body{margin:0;background:#101820;height:100%}canvas{display:block;margin:0 auto;background:#16222e}</style></head>
+<body><canvas id="c" width="1280" height="720"></canvas>
+<script>
+"use strict";
+// Cover or High Ground: a complete 3-map turn-based tactics campaign.
+// 5 heroes, terrain that changes the maths (thornwood cover -3, high ground
+// +1 range and -1 damage taken, shrine heals +4), abilities with cooldowns,
+// an enemy AI that hunts the weakest hero, upgrades between maps, boss finale.
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const W=1280,H=720,COLS=12,ROWS=8,T=64,OX=28,OY=118;
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+const key=(x,y)=>x+','+y;
+let audio=null;
+function beep(f,d,type){try{if(!audio)audio=new (window.AudioContext||window.webkitAudioContext)();
+  const o=audio.createOscillator(),g=audio.createGain();o.type=type||'sine';o.frequency.value=f;
+  g.gain.setValueAtTime(.08,audio.currentTime);g.gain.exponentialRampToValueAtTime(.001,audio.currentTime+(d||.12));
+  o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+(d||.12));}catch(e){}}
+
+// terrain: . plain  T thornwood cover  ^ high ground  ~ river  = bridge  # wall  S shrine
+const MAPS=[
+ {name:"Map 1 — Thornbridge River",objective:"Defeat all 5 enemies. Cross at the bridge or take the high ground.",
+  rows:["....T..^....","..T...~~..T.",".^....~~....","......==..T.","..T...~~....","....^~~~..^.",".T....~~....","....T..^..T."],
+  heroes:[[1,1],[1,3],[0,4],[1,6],[2,4]],
+  foes:[["Husk",8,1],["Spitter",10,2],["Husk",9,4],["Brute",10,5],["Hexer",11,3]]},
+ {name:"Map 2 — Ruined Walls",objective:"Defeat all 6 enemies. Walls block movement; cover still saves you.",
+  rows:["..T..#...^..","....T#..T...",".^...#......","...##...T...","..T....##...","......T..#^.",".T..^...#...","....T....T.."],
+  heroes:[[1,1],[1,3],[0,4],[1,6],[2,4]],
+  foes:[["Husk",8,1],["Spitter",10,1],["Brute",9,3],["Hexer",11,4],["Husk",8,6],["Spitter",10,6]]},
+ {name:"Map 3 — Shrine of the Ledger-Keeper",objective:"Defeat the Ledger-Keeper and his guard. The shrine heals +4 each round.",
+  rows:["..T...^...T.","....T....^..",".^....SS....","..T...SS..T.","......^.....",".T....T...^.","....^....T..","..T......T.."],
+  heroes:[[1,1],[1,3],[0,4],[1,6],[2,4]],
+  foes:[["Husk",8,1],["Hexer",10,2],["Ledger-Keeper",10,3],["Brute",9,5],["Spitter",11,6],["Husk",8,6]]}
+];
+const HERO_DEFS=[
+ {name:"Warden",hp:34,move:4,range:1,dmg:9,ability:"Shield Wall",cd:2,color:"#e8b64c",glyph:"W",desc:"Guard: allies beside you take -4"},
+ {name:"Longbow",hp:24,move:4,range:4,dmg:8,ability:"Pinning Shot",cd:2,color:"#7fd069",glyph:"L",desc:"Pin: target cannot move next turn"},
+ {name:"Thornmage",hp:22,move:3,range:3,dmg:7,ability:"Briar Burst",cd:3,color:"#c77dff",glyph:"T",desc:"3x3 burst, 7 dmg before cover"},
+ {name:"Mender",hp:24,move:4,range:2,dmg:5,ability:"Mend",cd:2,color:"#6ee7e0",glyph:"M",desc:"Heal an ally for +11"},
+ {name:"Duelist",hp:28,move:5,range:1,dmg:10,ability:"Lunge",cd:2,color:"#ff8fa3",glyph:"D",desc:"Strike from 2 tiles away, +3 dmg"}
+];
+const FOE_DEFS={
+ "Husk":{hp:18,move:3,range:1,dmg:6,color:"#9aa5b1",glyph:"h"},
+ "Spitter":{hp:14,move:3,range:3,dmg:6,color:"#a3b18a",glyph:"s"},
+ "Brute":{hp:30,move:3,range:1,dmg:10,color:"#bc6c25",glyph:"B"},
+ "Hexer":{hp:15,move:3,range:3,dmg:8,color:"#9d4edd",glyph:"x"},
+ "Ledger-Keeper":{hp:52,move:3,range:2,dmg:12,color:"#ef476f",glyph:"K"}
+};
+let state,upgrades={hp:0,dmg:0,move:0};
+function terrainAt(x,y){if(x<0||y<0||x>=COLS||y>=ROWS)return '#';return MAPS[state.map].rows[y][x];}
+function passable(x,y){const t=terrainAt(x,y);return t!=='#'&&t!=='~';}
+function unitAt(x,y){return state.units.find(u=>u.hp>0&&u.x===x&&u.y===y);}
+function newCampaign(){upgrades={hp:0,dmg:0,move:0};startMap(0);}
+function startMap(i){
+  const m=MAPS[i];state={screen:'battle',map:i,round:1,phase:'player',mode:'move',sel:0,cursor:{x:1,y:1},
+    log:["Your turn. Blue = move, red = attack range."],units:[],floaters:[],shake:0};
+  HERO_DEFS.forEach((d,j)=>{state.units.push({side:'hero',name:d.name,glyph:d.glyph,color:d.color,
+    x:m.heroes[j][0],y:m.heroes[j][1],maxhp:d.hp+upgrades.hp,hp:d.hp+upgrades.hp,
+    move:d.move+upgrades.move,range:d.range,dmg:d.dmg+upgrades.dmg,ability:d.ability,cdMax:d.cd,cd:0,
+    desc:d.desc,moved:false,acted:false,pinned:false,guard:false});});
+  m.foes.forEach(f=>{const d=FOE_DEFS[f[0]];state.units.push({side:'foe',name:f[0],glyph:d.glyph,color:d.color,
+    x:f[1],y:f[2],maxhp:d.hp,hp:d.hp,move:d.move,range:d.range,dmg:d.dmg,moved:false,acted:false,pinned:false});});
+  state.sel=0;
+}
+function heroes(){return state.units.filter(u=>u.side==='hero'&&u.hp>0);}
+function foes(){return state.units.filter(u=>u.side==='foe'&&u.hp>0);}
+function selected(){return heroes()[Math.min(state.sel,heroes().length-1)];}
+// One damage formula used by preview badges AND real hits, so numbers never lie.
+function damagePreview(attacker,defender,base){
+  let dmg=base===undefined?attacker.dmg:base;const notes=[];
+  if(terrainAt(defender.x,defender.y)==='T'){dmg-=3;notes.push('cover -3');}
+  if(terrainAt(defender.x,defender.y)==='^'){dmg-=1;notes.push('high ground -1');}
+  if(defender.side==='hero'&&heroes().some(h=>h.name==='Warden'&&h!==defender&&dist(h,defender)===1)){dmg-=4;notes.push('guard -4');}
+  return {dmg:Math.max(1,dmg),notes};
+}
+function effRange(u){return u.range+(terrainAt(u.x,u.y)==='^'?1:0);}
+function reachable(u){
+  const seen=new Map([[key(u.x,u.y),0]]),q=[{x:u.x,y:u.y,d:0}];
+  while(q.length){const cur=q.shift();if(cur.d>=u.move)continue;
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const x=cur.x+dx,y=cur.y+dy,k=key(x,y);
+      if(seen.has(k)||!passable(x,y)||unitAt(x,y))continue;seen.set(k,cur.d+1);q.push({x,y,d:cur.d+1});}}
+  seen.delete(key(u.x,u.y));return seen;
+}
+function canReachHero(f){ // the "!" warning: move+range covers a hero tile
+  const reach=f.move+effRange(f);
+  return heroes().some(h=>dist(f,h)<=reach);
+}
+function log(s){state.log.unshift(s);state.log=state.log.slice(0,4);}
+function floater(x,y,text,color){state.floaters.push({x,y,text,color,t:0});}
+function hit(attacker,defender,base,label){
+  const p=damagePreview(attacker,defender,base);defender.hp-=p.dmg;
+  floater(defender.x,defender.y,'-'+p.dmg+' HP','#ffd166');beep(defender.side==='foe'?520:180,.14,'square');
+  log((label||attacker.name)+' hits '+defender.name+' for '+p.dmg+(p.notes.length?' ('+p.notes.join(', ')+')':'')+'.');
+  if(defender.hp<=0){defender.hp=0;log(defender.name+' falls.');beep(120,.3,'sawtooth');}
+  checkEnd();
+}
+function checkEnd(){
+  if(state.screen!=='battle')return;
+  if(foes().length===0){
+    if(state.map>=2){state.screen='win';beep(784,.4);}
+    else state.screen='upgrade';
+  }else if(heroes().length===0){state.screen='lose';beep(90,.5,'sawtooth');}
+}
+function afterHeroAction(u){u.acted=true;u.moved=true;
+  const next=heroes().findIndex(h=>!h.acted);if(next>=0)state.sel=next;state.mode='move';}
+function useAbility(u,tx,ty){
+  if(u.cd>0||u.acted)return false;
+  const target=unitAt(tx,ty);
+  if(u.name==='Warden'){u.guard=true;u.cd=u.cdMax;floater(u.x,u.y,'GUARD','#ffe29a');log('Warden raises Shield Wall: adjacent allies take -4.');}
+  else if(u.name==='Longbow'){if(!target||target.side!=='foe'||dist(u,target)>effRange(u)+1)return false;
+    target.pinned=true;u.cd=u.cdMax;hit(u,target,u.dmg-2,'Pinning Shot');log(target.name+' is pinned: no move next turn.');}
+  else if(u.name==='Thornmage'){if(dist(u,{x:tx,y:ty})>effRange(u))return false;u.cd=u.cdMax;
+    foes().filter(f=>Math.abs(f.x-tx)<=1&&Math.abs(f.y-ty)<=1).forEach(f=>hit(u,f,7,'Briar Burst'));
+    log('Briar Burst erupts in a 3x3 thorn square.');}
+  else if(u.name==='Mender'){if(!target||target.side!=='hero'||dist(u,target)>3)return false;
+    target.hp=Math.min(target.maxhp,target.hp+11);u.cd=u.cdMax;floater(target.x,target.y,'+11 HP','#8affc1');
+    log('Mender heals '+target.name+' for 11.');beep(880,.2);}
+  else if(u.name==='Duelist'){if(!target||target.side!=='foe'||dist(u,target)>2)return false;
+    u.cd=u.cdMax;hit(u,target,u.dmg+3,'Lunge');}
+  afterHeroAction(u);return true;
+}
+function clickTile(x,y){
+  if(state.screen==='menu'){newCampaign();return;}
+  if(state.screen==='win'||state.screen==='lose'){state.screen='menu';return;}
+  if(state.screen!=='battle'||state.phase!=='player')return;
+  beep(440,.05);
+  const u=selected();if(!u)return;state.cursor={x,y};
+  const clicked=unitAt(x,y);
+  if(clicked&&clicked.side==='hero'){state.sel=heroes().indexOf(clicked);state.mode='move';return;}
+  if(u.acted)return;
+  if(state.mode==='ability'){if(useAbility(u,x,y))return;state.mode='move';return;}
+  if(clicked&&clicked.side==='foe'){
+    if(dist(u,clicked)<=effRange(u)){hit(u,clicked);afterHeroAction(u);}
+    else log(clicked.name+' is out of range ('+dist(u,clicked)+' tiles, range '+effRange(u)+').');
+    return;
+  }
+  if(!u.moved&&reachable(u).has(key(x,y))){u.x=x;u.y=y;u.moved=true;beep(330,.08);
+    log(u.name+' moves to '+(terrainAt(x,y)==='T'?'thornwood cover (-3)':terrainAt(x,y)==='^'?'high ground (+1 range)':'open ground')+'.');}
+}
+function endTurn(){
+  if(state.screen!=='battle'||state.phase!=='player')return;
+  state.phase='enemy';log('Enemy turn: they hunt your weakest hero.');
+  const queue=foes().slice();let i=0;
+  (function step(){
+    if(state.screen!=='battle')return;
+    if(i>=queue.length){ // new round
+      state.round++;state.phase='player';
+      heroes().forEach(h=>{h.moved=false;h.acted=false;if(h.cd>0)h.cd--;
+        if(terrainAt(h.x,h.y)==='S'&&h.hp<h.maxhp){h.hp=Math.min(h.maxhp,h.hp+4);floater(h.x,h.y,'+4 shrine','#8affc1');}});
+      foes().forEach(f=>{f.pinned=false;});
+      state.sel=0;state.mode='move';log('Round '+state.round+'. Your turn.');draw();return;
+    }
+    const f=queue[i++];if(f.hp<=0){step();return;}
+    const targets=heroes().sort((a,b)=>a.hp-b.hp);if(!targets.length)return;
+    let target=targets[0];
+    if(dist(f,target)>effRange(f)&&!f.pinned){
+      const reach=reachable(f);let best=null,bestScore=1e9;
+      reach.forEach((d,k)=>{const[x,y]=k.split(',').map(Number);
+        const score=dist({x,y},target)*10+d;if(score<bestScore){bestScore=score;best={x,y};}});
+      if(best){f.x=best.x;f.y=best.y;}
+    }
+    const inRange=heroes().filter(h=>dist(f,h)<=effRange(f)).sort((a,b)=>a.hp-b.hp);
+    if(inRange.length)hit(f,inRange[0]);
+    draw();setTimeout(step,420);
+  })();
+}
+function chooseUpgrade(n){
+  if(state.screen!=='upgrade')return;
+  if(n===1){upgrades.hp+=6;log('Upgrade: +6 max HP for every hero.');}
+  if(n===2){upgrades.dmg+=2;log('Upgrade: +2 damage for every hero.');}
+  if(n===3){upgrades.move+=1;log('Upgrade: +1 move for every hero.');}
+  beep(660,.25);startMap(state.map+1);
+}
+// ---------- drawing ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function text(s,x,y,size,color,align,bold){ctx.fillStyle=color;ctx.font=(bold?'700 ':'')+size+'px system-ui,sans-serif';
+  ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);}
+function tileColor(t,x,y){const alt=(x+y)%2===0;
+  return t==='~'?'#1d4e6b':t==='='?'#8a6b45':t==='#'?'#3a3f4a':t==='T'?(alt?'#234d2e':'#1e4428'):
+    t==='^'?(alt?'#6b5a35':'#63522f'):t==='S'?'#4a3a6b':(alt?'#2b3a2e':'#27362b');}
+function drawUnit(u){
+  const cx=OX+u.x*T+T/2,cy=OY+u.y*T+T/2;
+  ctx.fillStyle='rgba(0,0,0,.35)';ctx.beginPath();ctx.ellipse(cx,cy+22,20,7,0,0,7);ctx.fill();
+  ctx.fillStyle=u.color;ctx.beginPath();ctx.arc(cx,cy-2,21,0,7);ctx.fill();
+  ctx.lineWidth=3;ctx.strokeStyle=u.side==='hero'?'#eaf6ff':'#2b0f16';ctx.stroke();
+  text(u.glyph,cx,cy-3,22,'#12202c','center',true);
+  // hp bar
+  ctx.fillStyle='#101820';ctx.fillRect(cx-24,cy+20,48,8);
+  ctx.fillStyle=u.hp/u.maxhp>.4?'#7fd069':'#ef476f';ctx.fillRect(cx-23,cy+21,46*Math.max(0,u.hp/u.maxhp),6);
+  text(u.hp+'',cx,cy+34,11,'#ffffff','center',true);
+  if(u.side==='foe'&&state.phase==='player'&&canReachHero(u)){
+    ctx.fillStyle='#ef476f';ctx.beginPath();ctx.arc(cx+20,cy-22,11,0,7);ctx.fill();
+    text('!',cx+20,cy-22,15,'#fff','center',true);}
+  if(u.pinned)text('PIN',cx,cy-30,10,'#ffd166','center',true);
+}
+function draw(){
+  ctx.fillStyle='#16222e';ctx.fillRect(0,0,W,H);
+  if(state.screen==='menu'){
+    text('COVER OR HIGH GROUND?',W/2,170,58,'#ffd166','center',true);
+    text('A 3-map turn-based tactics campaign: 5 heroes, terrain maths, cooldown abilities, a boss.',W/2,235,21,'#dbeafe','center');
+    text('Thornwood cover: -3 damage    High ground: +1 range    Shrine: +4 HP / round',W/2,300,20,'#8affc1','center',true);
+    text('Enemies hunt your weakest hero — the red ! marks who can reach you.',W/2,345,20,'#ffb3c1','center');
+    rr(W/2-170,420,340,64,14);ctx.fillStyle='#e8b64c';ctx.fill();
+    text('CLICK OR PRESS ENTER TO PLAY',W/2,453,20,'#12202c','center',true);
+    text('Mouse + keyboard: arrows move cursor, Enter acts, Tab next hero, M move, A attack, F ability, Space end turn',W/2,560,16,'#9fb3c8','center');
+    return;
+  }
+  if(state.screen==='upgrade'){
+    text('MAP CLEARED — CHOOSE AN UPGRADE',W/2,150,40,'#ffd166','center',true);
+    const opts=[['[1] +6 MAX HP','Every hero, healed into the next map'],['[2] +2 DAMAGE','Every hero hits harder'],['[3] +1 MOVE','Every hero reaches one tile farther']];
+    opts.forEach((o,i)=>{const x=150+i*350;rr(x,280,300,190,16);ctx.fillStyle='#22384a';ctx.fill();
+      ctx.strokeStyle='#e8b64c';ctx.lineWidth=3;ctx.stroke();
+      text(o[0],x+150,345,28,'#fff','center',true);text(o[1],x+150,405,16,'#cbd5e1','center');});
+    text('Press 1, 2 or 3 (or click a card). Next: '+MAPS[state.map+1].name,W/2,560,19,'#dbeafe','center');
+    return;
+  }
+  if(state.screen==='win'||state.screen==='lose'){
+    text(state.screen==='win'?'THE LEDGER-KEEPER FALLS — YOU WIN!':'YOUR PARTY FALLS',W/2,260,44,
+      state.screen==='win'?'#8affc1':'#ef476f','center',true);
+    text(state.screen==='win'?'All 3 maps cleared. Cover and high ground carried the day.':'Tip: end turns in thornwood cover, keep the Mender behind the Warden.',W/2,340,20,'#dbeafe','center');
+    text('Click or press Enter for the menu.',W/2,430,18,'#9fb3c8','center');return;
+  }
+  const m=MAPS[state.map],u=selected();
+  text('COVER OR HIGH GROUND?',28,34,30,'#ffd166','left',true);
+  text(m.name+'   ·   Round '+state.round+'   ·   '+(state.phase==='player'?'YOUR TURN':'ENEMY TURN'),28,72,18,'#dbeafe','left',true);
+  text(m.objective,28,98,15,'#9fb3c8','left');
+  // turn-order strip: heroes then foes, acted dimmed
+  let tx=760;state.units.filter(x=>x.hp>0).forEach(x=>{
+    ctx.globalAlpha=(x.side==='hero'&&x.acted)?.35:1;ctx.fillStyle=x.color;
+    ctx.beginPath();ctx.arc(tx,42,16,0,7);ctx.fill();text(x.glyph,tx,43,15,'#12202c','center',true);tx+=38;});
+  ctx.globalAlpha=1;text('turn order →',760,72,12,'#9fb3c8','left');
+  // grid
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){const t=terrainAt(x,y);
+    ctx.fillStyle=tileColor(t,x,y);ctx.fillRect(OX+x*T,OY+y*T,T-2,T-2);
+    if(t==='T'){ctx.fillStyle='#3f7d4e';for(let i=0;i<3;i++){ctx.beginPath();
+      ctx.moveTo(OX+x*T+14+i*18,OY+y*T+44);ctx.lineTo(OX+x*T+23+i*18,OY+y*T+16);ctx.lineTo(OX+x*T+32+i*18,OY+y*T+44);ctx.fill();}}
+    if(t==='^')text('▲',OX+x*T+T/2,OY+y*T+16,16,'#ffe29a','center');
+    if(t==='S')text('✦',OX+x*T+T/2,OY+y*T+16,18,'#d8b4fe','center');
+    if(t==='~')text('≈',OX+x*T+T/2,OY+y*T+T/2,22,'#7dd3fc','center');
+  }
+  const badges=[];
+  // overlays for selected hero
+  if(u&&state.phase==='player'&&!u.acted){
+    if(state.mode==='move'&&!u.moved){ctx.fillStyle='rgba(80,160,255,.38)';
+      reachable(u).forEach((d,k)=>{const[x,y]=k.split(',').map(Number);ctx.fillRect(OX+x*T+3,OY+y*T+3,T-8,T-8);});}
+    // attack / ability preview badges: exact damage after cover, high ground, guard
+    foes().forEach(f=>{
+      const inAtk=dist(u,f)<=effRange(u);
+      const inAbility=(u.name==='Thornmage'&&dist(u,{x:f.x,y:f.y})<=effRange(u)+1)||
+        (u.name==='Duelist'&&dist(u,f)<=2)||(u.name==='Longbow'&&dist(u,f)<=effRange(u)+1);
+      if(state.mode==='ability'&&inAbility&&u.cd===0){
+        const base=u.name==='Thornmage'?7:u.name==='Duelist'?u.dmg+3:u.dmg-2;
+        const p=damagePreview(u,f,base);
+        ctx.strokeStyle='#c77dff';ctx.lineWidth=3;ctx.strokeRect(OX+f.x*T+3,OY+f.y*T+3,T-8,T-8);
+        badges.push({x:f.x,y:f.y,dmg:p.dmg,color:'#7b2cbf'});
+      }else if(inAtk){
+        const p=damagePreview(u,f);
+        ctx.strokeStyle='#ef476f';ctx.lineWidth=3;ctx.strokeRect(OX+f.x*T+3,OY+f.y*T+3,T-8,T-8);
+        badges.push({x:f.x,y:f.y,dmg:p.dmg,color:'#c9184a'});
+      }
+    });
+    ctx.strokeStyle='#ffd166';ctx.lineWidth=4;ctx.strokeRect(OX+u.x*T+2,OY+u.y*T+2,T-6,T-6);
+  }
+  ctx.strokeStyle='#ffffff';ctx.lineWidth=2;
+  ctx.strokeRect(OX+state.cursor.x*T+5,OY+state.cursor.y*T+5,T-12,T-12);
+  state.units.filter(x=>x.hp>0).forEach(drawUnit);
+  badges.forEach(b=>{rr(OX+b.x*T+2,OY+b.y*T+2,50,20,8);ctx.fillStyle=b.color;ctx.fill();
+    ctx.strokeStyle='#fff';ctx.lineWidth=1.5;ctx.stroke();
+    text('-'+b.dmg+' HP',OX+b.x*T+27,OY+b.y*T+12,13,'#fff','center',true);});
+  state.floaters.forEach(f=>text(f.text,OX+f.x*T+T/2,OY+f.y*T-8-f.t*0.5,16,f.color,'center',true));
+  // side panel
+  const px=OX+COLS*T+24;rr(px,OY,1280-px-20,ROWS*T,14);ctx.fillStyle='#1e2f3f';ctx.fill();
+  if(u){
+    text(u.name.toUpperCase(),px+18,OY+34,26,u.color,'left',true);
+    text('HP '+u.hp+'/'+u.maxhp+'   Move '+u.move+'   Range '+effRange(u)+(terrainAt(u.x,u.y)==='^'?' (+1 high)':'')+'   DMG '+u.dmg,px+18,OY+66,15,'#e2e8f0','left');
+    text(u.desc,px+18,OY+92,13,'#9fb3c8','left');
+    const btns=[['MOVE  [M]',state.mode==='move'],['ATTACK  [A] click red foe',state.mode==='attack'],
+      [u.ability.toUpperCase()+'  [F]'+(u.cd>0?'  cd '+u.cd+' rounds':' ready'),state.mode==='ability'],
+      ['WAIT',false],['END TURN  [Space]',false]];
+    btns.forEach((b,i)=>{const y=OY+118+i*52;rr(px+16,y,1280-px-52,42,10);
+      ctx.fillStyle=b[1]?'#e8b64c':'#2c4356';ctx.fill();
+      text(b[0],px+30,y+21,15,b[1]?'#12202c':'#e2e8f0','left',true);});
+    text('Heroes left '+heroes().length+'/5 · Enemies left '+foes().length,px+18,OY+392,15,'#ffd166','left',true);
+    state.log.forEach((s,i)=>text(s.slice(0,44),px+18,OY+424+i*22,12.5,'#cbd5e1','left'));
+  }
+  text('Cover -3 · High ground +1 range · Shrine +4 · ! = can reach a hero · preview = exact damage',28,H-22,15,'#8affc1','left',true);
+}
+// input
+cv.addEventListener('click',e=>{
+  const r=cv.getBoundingClientRect(),mx=(e.clientX-r.left)*W/r.width,my=(e.clientY-r.top)*H/r.height;
+  if(state.screen==='upgrade'){for(let i=0;i<3;i++)if(mx>150+i*350&&mx<450+i*350&&my>280&&my<470)chooseUpgrade(i+1);draw();return;}
+  if(state.screen!=='battle'){clickTile(0,0);draw();return;}
+  const px=OX+COLS*T+24;
+  if(mx>px&&state.phase==='player'){const i=Math.floor((my-(OY+118))/52);const u=selected();
+    if(i===0)state.mode='move';else if(i===1)state.mode='attack';
+    else if(i===2&&u&&u.cd===0){if(u.name==='Warden')useAbility(u,u.x,u.y);else state.mode='ability';}
+    else if(i===3&&u)afterHeroAction(u);else if(i===4)endTurn();draw();return;}
+  const x=Math.floor((mx-OX)/T),y=Math.floor((my-OY)/T);
+  if(x>=0&&x<COLS&&y>=0&&y<ROWS)clickTile(x,y);draw();
+});
+document.addEventListener('keydown',e=>{
+  if(state.screen==='menu'&&e.key==='Enter'){newCampaign();draw();return;}
+  if(state.screen==='upgrade'&&['1','2','3'].includes(e.key)){chooseUpgrade(+e.key);draw();return;}
+  if((state.screen==='win'||state.screen==='lose')&&e.key==='Enter'){state.screen='menu';draw();return;}
+  if(state.screen!=='battle')return;
+  const c=state.cursor;
+  if(e.key==='ArrowLeft')c.x=Math.max(0,c.x-1);else if(e.key==='ArrowRight')c.x=Math.min(COLS-1,c.x+1);
+  else if(e.key==='ArrowUp')c.y=Math.max(0,c.y-1);else if(e.key==='ArrowDown')c.y=Math.min(ROWS-1,c.y+1);
+  else if(e.key==='Enter')clickTile(c.x,c.y);
+  else if(e.key==='Tab'){e.preventDefault();state.sel=(state.sel+1)%Math.max(1,heroes().length);}
+  else if(e.key===' '){e.preventDefault();endTurn();}
+  else if(e.key==='m'||e.key==='M')state.mode='move';
+  else if(e.key==='a'||e.key==='A')state.mode='attack';
+  else if(e.key==='f'||e.key==='F'){const u=selected();if(u&&u.cd===0){if(u.name==='Warden')useAbility(u,u.x,u.y);else state.mode='ability';}}
+  draw();
+});
+// deterministic screenshot scenes (?shot=1..4), isolated from normal play
+const shot=new URLSearchParams(location.search).get('shot');
+state={screen:'menu',map:0,round:1,phase:'player',mode:'move',sel:0,cursor:{x:1,y:1},log:[],units:[],floaters:[]};
+if(shot){
+  newCampaign();
+  if(shot==='1'){ // mid-battle: move overlay + previews + ! warnings
+    const u=state.units[1];u.x=6;u.y=3;state.units[0].x=5;state.units[0].y=4;
+    state.units[2].x=4;state.units[2].y=5;state.units[4].x=2;state.units[4].y=4;
+    state.sel=1;state.cursor={x:8,y:1};
+    state.log=['Longbow holds the bridge: range 4.','Red badges = exact damage after cover.'];
+  }else if(shot==='2'){ // Briar Burst ability preview, per-enemy badges
+    const u=state.units[2];u.x=5;u.y=4;state.sel=2;state.mode='ability';state.cursor={x:8,y:4};
+    state.units[5].x=7;state.units[5].y=3;state.units[7].x=8;state.units[7].y=4;state.units[6].x=8;state.units[6].y=5;
+    state.log=['Briar Burst 3x3: badge = exact damage.','Thornwood cover cuts 7 to 4.'];
+  }else if(shot==='3'){ // boss map + shrine + attack preview
+    startMap(2);const u=state.units[4];u.x=9;u.y=3;state.units[0].x=7;state.units[0].y=4;
+    state.units[3].x=6;state.units[3].y=2;state.sel=4;state.cursor={x:10,y:3};
+    state.log=['Boss: Ledger-Keeper, 52 HP.','Shrine heals +4 each round.'];
+  }else if(shot==='4'){state.screen='upgrade';}
+}
+draw();
+setInterval(()=>{state.floaters.forEach(f=>f.t++);state.floaters=state.floaters.filter(f=>f.t<50);if(state.floaters.length)draw();},50);
+</script></body></html>
