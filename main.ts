@@ -1,3 +1,12 @@
+// Cover or High Ground? 5 Heroes Across 3 Maps — entrypoint for this tactics entry.
+// The game itself is game/index.html: a 3-map campaign where thornwood cover cuts
+// damage by 3, high ground adds 1 range, abilities run on cooldowns, and every
+// preview badge shows the exact damage after terrain and guard. This program
+// hands the game and its four screenshots in and writes the dossier the judge reads.
+const ENTRY_TITLE = 'Cover or High Ground? 5 Heroes Across 3 Maps';
+const ENTRY_MAPS = ['Thornbridge River', 'Ruined Walls', 'Shrine of the Ledger-Keeper'];
+console.log(`${ENTRY_TITLE}: ${ENTRY_MAPS.length} maps (${ENTRY_MAPS.join(' -> ')})`);
+
 // A working best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
