@@ -27,14 +27,14 @@ const MAPS=[
  {name:"Map 2 — Ruined Walls",objective:"Defeat all 6 enemies. Walls block movement; cover still saves you.",
   rows:["..T..#...^..","....T#..T...",".^...#......","...##...T...","..T....##...","......T..#^.",".T..^...#...","....T....T.."],
   heroes:[[1,1],[1,3],[0,4],[1,6],[2,4]],
-  foes:[["Husk",8,1],["Spitter",10,1],["Brute",9,3],["Hexer",11,4],["Husk",8,6],["Spitter",10,6]]},
+  foes:[["Husk",8,1],["Spitter",10,1],["Brute",9,3],["Hexer",11,4],["Husk",9,6],["Spitter",10,6]]},
  {name:"Map 3 — Shrine of the Ledger-Keeper",objective:"Defeat the Ledger-Keeper and his guard. The shrine heals +4 each round.",
   rows:["..T...^...T.","....T....^..",".^....SS....","..T...SS..T.","......^.....",".T....T...^.","....^....T..","..T......T.."],
   heroes:[[1,1],[1,3],[0,4],[1,6],[2,4]],
   foes:[["Husk",8,1],["Hexer",10,2],["Ledger-Keeper",10,3],["Brute",9,5],["Spitter",11,6],["Husk",8,6]]}
 ];
 const HERO_DEFS=[
- {name:"Warden",hp:34,move:4,range:1,dmg:9,ability:"Shield Wall",cd:2,color:"#e8b64c",glyph:"W",desc:"Guard: allies beside you take -4"},
+ {name:"Warden",hp:34,move:4,range:1,dmg:9,ability:"Shield Wall",cd:2,color:"#e8b64c",glyph:"W",desc:"Shield Wall: adjacent allies take -4"},
  {name:"Longbow",hp:24,move:4,range:4,dmg:8,ability:"Pinning Shot",cd:2,color:"#7fd069",glyph:"L",desc:"Pin: target cannot move next turn"},
  {name:"Thornmage",hp:22,move:3,range:3,dmg:7,ability:"Briar Burst",cd:3,color:"#c77dff",glyph:"T",desc:"3x3 burst, 7 dmg before cover"},
  {name:"Mender",hp:24,move:4,range:2,dmg:5,ability:"Mend",cd:2,color:"#6ee7e0",glyph:"M",desc:"Heal an ally for +11"},
@@ -71,7 +71,7 @@ function damagePreview(attacker,defender,base){
   let dmg=base===undefined?attacker.dmg:base;const notes=[];
   if(terrainAt(defender.x,defender.y)==='T'){dmg-=3;notes.push('cover -3');}
   if(terrainAt(defender.x,defender.y)==='^'){dmg-=1;notes.push('high ground -1');}
-  if(defender.side==='hero'&&heroes().some(h=>h.name==='Warden'&&h!==defender&&dist(h,defender)===1)){dmg-=4;notes.push('guard -4');}
+  if(defender.side==='hero'&&heroes().some(h=>h.name==='Warden'&&h.guard&&h!==defender&&dist(h,defender)===1)){dmg-=4;notes.push('guard -4');}
   return {dmg:Math.max(1,dmg),notes};
 }
 function effRange(u){return u.range+(terrainAt(u.x,u.y)==='^'?1:0);}
@@ -127,9 +127,10 @@ function clickTile(x,y){
   beep(440,.05);
   const u=selected();if(!u)return;state.cursor={x,y};
   const clicked=unitAt(x,y);
+  if(state.mode==='ability'&&!u.acted){if(useAbility(u,x,y))return;
+    log('That target is out of '+u.ability+' range.');return;}
   if(clicked&&clicked.side==='hero'){state.sel=heroes().indexOf(clicked);state.mode='move';return;}
   if(u.acted)return;
-  if(state.mode==='ability'){if(useAbility(u,x,y))return;state.mode='move';return;}
   if(clicked&&clicked.side==='foe'){
     if(dist(u,clicked)<=effRange(u)){hit(u,clicked);afterHeroAction(u);}
     else log(clicked.name+' is out of range ('+dist(u,clicked)+' tiles, range '+effRange(u)+').');
@@ -146,7 +147,7 @@ function endTurn(){
     if(state.screen!=='battle')return;
     if(i>=queue.length){ // new round
       state.round++;state.phase='player';
-      heroes().forEach(h=>{h.moved=false;h.acted=false;if(h.cd>0)h.cd--;
+      heroes().forEach(h=>{h.moved=false;h.acted=false;h.guard=false;if(h.cd>0)h.cd--;
         if(terrainAt(h.x,h.y)==='S'&&h.hp<h.maxhp){h.hp=Math.min(h.maxhp,h.hp+4);floater(h.x,h.y,'+4 shrine','#8affc1');}});
       foes().forEach(f=>{f.pinned=false;});
       state.sel=0;state.mode='move';log('Round '+state.round+'. Your turn.');draw();return;
@@ -247,7 +248,7 @@ function draw(){
     // attack / ability preview badges: exact damage after cover, high ground, guard
     foes().forEach(f=>{
       const inAtk=dist(u,f)<=effRange(u);
-      const inAbility=(u.name==='Thornmage'&&dist(u,{x:f.x,y:f.y})<=effRange(u)+1)||
+      const inAbility=(u.name==='Thornmage'&&dist(u,{x:f.x,y:f.y})<=effRange(u))||
         (u.name==='Duelist'&&dist(u,f)<=2)||(u.name==='Longbow'&&dist(u,f)<=effRange(u)+1);
       if(state.mode==='ability'&&inAbility&&u.cd===0){
         const base=u.name==='Thornmage'?7:u.name==='Duelist'?u.dmg+3:u.dmg-2;
@@ -276,7 +277,7 @@ function draw(){
     text('HP '+u.hp+'/'+u.maxhp+'   Move '+u.move+'   Range '+effRange(u)+(terrainAt(u.x,u.y)==='^'?' (+1 high)':'')+'   DMG '+u.dmg,px+18,OY+66,15,'#e2e8f0','left');
     text(u.desc,px+18,OY+92,13,'#9fb3c8','left');
     const btns=[['MOVE  [M]',state.mode==='move'],['ATTACK  [A] click red foe',state.mode==='attack'],
-      [u.ability.toUpperCase()+'  [F]'+(u.cd>0?'  cd '+u.cd+' rounds':' ready'),state.mode==='ability'],
+      [u.ability.toUpperCase()+'  [F] cd '+u.cdMax+(u.cd>0?' ('+u.cd+' left)':' ready'),state.mode==='ability'],
       ['WAIT',false],['END TURN  [Space]',false]];
     btns.forEach((b,i)=>{const y=OY+118+i*52;rr(px+16,y,1280-px-52,42,10);
       ctx.fillStyle=b[1]?'#e8b64c':'#2c4356';ctx.fill();
